@@ -5,6 +5,7 @@ from api.data_db import get_commits_from_db
 from config.settings import TEMP_FILES_BASE_PATH
 from core.git_operations import get_repo
 from .diff import get_contributions_from_diffs
+from .identities import build_identity_map
 from collections import defaultdict
 from datetime import datetime, timedelta
 
@@ -26,6 +27,8 @@ def extract_contributions(repo_path, commit_limit=None, skip=0, fetch_updates=Fa
     create_temp_dir()
 
     contributions = []
+    # Ενοποίηση ατόμων: ίδιο email ή ίδιο όνομα → ένας canonical contributor
+    identities = build_identity_map(repo_path)
 
     # Iterate over commits in the active branch
     for commit in repo.iter_commits(max_count=commit_limit, skip=skip):
@@ -43,7 +46,10 @@ def extract_contributions(repo_path, commit_limit=None, skip=0, fetch_updates=Fa
             # This is a merge commit
             continue
 
-        contributions += get_contributions_from_diffs(commit, diffs)
+        author = identities.canonical_name(commit.author.name, commit.author.email)
+        for c in get_contributions_from_diffs(commit, diffs):
+            c["author"] = author
+            contributions.append(c)
 
     return contributions
 

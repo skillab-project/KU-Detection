@@ -51,6 +51,7 @@ from flask import Blueprint, request, jsonify
 from core.utils.code_file import CodeFile
 from core.git_operations import clone_repo, repo_exists
 from core.git_operations.repo import pull_repo
+from core.git_operations.identities import build_identity_map
 from core.analysis.detector17_analyzer import detector17_file_scan
 from core.ml_operations.detector17_loader import load_detector17_model
 from config.settings import CLONED_REPO_BASE_PATH
@@ -175,16 +176,26 @@ def _extract_detector17_files(local_path: str, commit_limit: int = _COMMIT_LIMIT
       - read_files_from_dict_list (which skips files whose SHA already has
         legacy analysis, and overwrites basename collisions)
 
+    Merge commits are SKIPPED (same as the legacy extract_contributions):
+    diffing a merge against its first parent would attribute every change of
+    the merged branch/PR to whoever performed the merge.
+
+    Authors are deduplicated via build_identity_map(): identities that share
+    the same email OR the same name are merged into one canonical person
+    (e.g. "Andrea Zoitl <a.f.zoitl@...>" + "Andrea F. Zoitl <...>").
+
     Returns ({unique_key: CodeFile}, total_commits) ready for Detector17 inference.
     The unique_key is "<sha_short>:<relative_path>" so files with the same
     basename in different directories don't collide.
     """
     repo = git.Repo(local_path)
-    commits = list(repo.iter_commits('HEAD', max_count=commit_limit))
+    # no_merges=True → commit_limit counts NON-merge commits (as the swagger docs say)
+    commits = list(repo.iter_commits('HEAD', max_count=commit_limit, no_merges=True))
     logging.info(
-        f"[detector17] walking {len(commits)} commits in {local_path} "
+        f"[detector17] walking {len(commits)} non-merge commits in {local_path} "
         f"(limit={commit_limit or 'full history'})"
     )
+    identities = build_identity_map(local_path)
 
     files = {}
     for commit in commits:
@@ -233,7 +244,7 @@ def _extract_detector17_files(local_path: str, commit_limit: int = _COMMIT_LIMIT
                 files[unique_key] = CodeFile(
                     filename=path,   # full relative path, not basename
                     content=content,
-                    author=commit.author.email or commit.author.name or "unknown",
+                    author=identities.canonical_email(commit.author.name, commit.author.email),
                     timestamp=commit.committed_datetime,
                     sha=commit.hexsha,
                 )
