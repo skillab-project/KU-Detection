@@ -784,7 +784,7 @@ class FlaskAPITests(unittest.TestCase):
         self.assertEqual(len(data), 2)
         ku_names = [item["ku_name"] for item in data]
         self.assertIn("KU_1", ku_names)
-        mock_calculate_risks.assert_called_once_with(organization="test_org", repo_name=None)  # ΝΕΟ
+        mock_calculate_risks.assert_called_once_with(organization="test_org", repo_name=None, active_since=None)
 
         # Σενάριο 2: Με repo_name -> φιλτράρισμα ανά repo  ΝΕΟ ΣΕΝΑΡΙΟ
         mock_calculate_risks.reset_mock()
@@ -796,7 +796,7 @@ class FlaskAPITests(unittest.TestCase):
         self.assertEqual(response.status_code, 200)
         data = json.loads(response.data)
         self.assertEqual(len(data), 1)
-        mock_calculate_risks.assert_called_once_with(organization="test_org", repo_name="my-repo")  # ΝΕΟ
+        mock_calculate_risks.assert_called_once_with(organization="test_org", repo_name="my-repo", active_since=None)
 
         # Σενάριο 3: Επιστροφή σφάλματος μέσα στα δεδομένα -> 500
         mock_calculate_risks.return_value = {"error": "Insufficient data"}
