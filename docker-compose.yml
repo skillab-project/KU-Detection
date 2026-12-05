@@ -14,7 +14,7 @@ services:
       - DB_USER=root
       - DB_PASSWORD=root
       # ΝΕΟ: Detector17 model κατεβαίνει από Hugging Face στο πρώτο boot
-      - DETECTOR17_HF_REPO=ElisavetKanidou/ku-detector-17
+      - DETECTOR17_HF_REPO=ElisavetKanidou/ku-detector-31
       - DETECTOR17_HF_REVISION=main
       # (προαιρετικό, μόνο αν το repo είναι private)
       # - HF_TOKEN=hf_xxxxxxxxxxxxxxx

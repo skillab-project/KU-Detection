@@ -1,10 +1,14 @@
 """
-Loader for the KU-Detector-17 UnixCoder checkpoint.
+Loader for the KU-Detector UnixCoder checkpoint (31 KUs since v9).
 
 v2 — supports both:
   (a) local checkpoint directory (set DETECTOR17_MODEL_PATH env var)
   (b) Hugging Face model repo (set DETECTOR17_HF_REPO env var, e.g.
-      "ElisavetKanidou/ku-detector-17")
+      "ElisavetKanidou/ku-detector-31")
+
+Per-KU decision thresholds are read from optimal_thresholds.json in the
+checkpoint directory (tuned on the validation set); KUs missing from it
+fall back to 0.5.
 
 Order of resolution:
   1. If DETECTOR17_HF_REPO is set → download from HF (cached by huggingface_hub)
@@ -16,6 +20,7 @@ the first boot subsequent restarts are instant.
 """
 
 import os
+import json
 import logging
 import torch
 import torch.nn as nn
@@ -30,7 +35,7 @@ log = logging.getLogger(__name__)
 
 
 class Detector17Classifier(nn.Module):
-    """UnixCoder [CLS] → Linear(768,256) → GELU → Linear(256,17)."""
+    """UnixCoder [CLS] → Linear(768,256) → GELU → Linear(256, NUM_DETECTOR17_KUS)."""
     def __init__(self, base_model_name: str = BASE_MODEL_NAME,
                  num_labels: int = NUM_DETECTOR17_KUS):
         super().__init__()
@@ -51,11 +56,13 @@ class Detector17Classifier(nn.Module):
 
 class Detector17Model:
     """Runtime wrapper. Call .predict(code_text) for a single file."""
-    def __init__(self, model, tokenizer, device, threshold: float = 0.5):
-        self.model     = model
-        self.tokenizer = tokenizer
-        self.device    = device
-        self.threshold = threshold
+    def __init__(self, model, tokenizer, device, threshold: float = 0.5,
+                 thresholds: dict = None):
+        self.model      = model
+        self.tokenizer  = tokenizer
+        self.device     = device
+        self.threshold  = threshold          # fallback for KUs without a tuned threshold
+        self.thresholds = thresholds or {}   # per-KU thresholds (optimal_thresholds.json)
         self.name      = "Detector17"
 
     def __str__(self):
@@ -77,7 +84,8 @@ class Detector17Model:
 
     def predict_binary(self, code: str) -> dict:
         probs = self.predict(code)
-        return {k: 1 if v >= self.threshold else 0 for k, v in probs.items()}
+        return {k: 1 if v >= self.thresholds.get(k, self.threshold) else 0
+                for k, v in probs.items()}
 
 
 # ─────────────────────────────────────────────────────────────────────────
@@ -110,6 +118,7 @@ def _resolve_checkpoint_dir() -> str:
             # (tokenizer.json is self-contained for fast tokenizers).
             allow_patterns=[
                 "best_model.pt",
+                "optimal_thresholds.json",
                 "tokenizer.json",
                 "tokenizer_config.json",
                 "special_tokens_map.json",
@@ -128,9 +137,9 @@ def _resolve_checkpoint_dir() -> str:
     raise FileNotFoundError(
         "Detector17 model not found.\n"
         "Set either:\n"
-        "  DETECTOR17_HF_REPO=ElisavetKanidou/ku-detector-17   (recommended)\n"
+        "  DETECTOR17_HF_REPO=ElisavetKanidou/ku-detector-31   (recommended)\n"
         "or:\n"
-        "  DETECTOR17_MODEL_PATH=/app/models/ku-detector-17    (local mount)\n"
+        "  DETECTOR17_MODEL_PATH=/app/models/ku-detector-31    (local mount)\n"
         f"Current values: HF_REPO={os.getenv('DETECTOR17_HF_REPO')!r}, "
         f"MODEL_PATH={os.getenv('DETECTOR17_MODEL_PATH')!r}"
     )
@@ -164,4 +173,15 @@ def load_detector17_model(checkpoint_dir: str = None,
     model.eval()
 
     log.info(f"[Detector17] Loaded weights from {ckpt_path} on {device}")
-    return Detector17Model(model, tokenizer, device)
+
+    # Per-KU thresholds tuned on the validation set
+    thresholds = {}
+    thr_path = os.path.join(checkpoint_dir, "optimal_thresholds.json")
+    if os.path.isfile(thr_path):
+        with open(thr_path) as fh:
+            thresholds = {k: float(v) for k, v in json.load(fh).items()}
+        log.info(f"[Detector17] Loaded {len(thresholds)} per-KU thresholds from {thr_path}")
+    else:
+        log.warning("[Detector17] optimal_thresholds.json not found — using 0.5 for every KU")
+
+    return Detector17Model(model, tokenizer, device, thresholds=thresholds)

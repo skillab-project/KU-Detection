@@ -322,15 +322,16 @@ def init_routes(app):
             logging.exception(f"Error in /organizationskills endpoint")
             return jsonify({"error": f"An unexpected error occurred: {e}"}), 500
 
-
     @app.route("/ku_risk", methods=["GET"])
     def get_ku_risk_endpoint():
         """
         Calculates and returns the risk associated with each Knowledge Unit (KU).
-        
+
         Query Parameters (optional):
         - repo_name: Φιλτράρει τα αποτελέσματα για συγκεκριμένο repository.
                     Αν δεν δοθεί, επιστρέφει για όλο τον οργανισμό.
+        - active_since: YYYY-MM-DD. Μετράνε μόνο όσοι contributors είναι
+                    ενεργοί από αυτή την ημερομηνία και μετά.
         """
         organization = request.headers.get('X-User-Organization')
         if not organization:
@@ -338,8 +339,17 @@ def init_routes(app):
 
         repo_name = request.args.get('repo_name')  # None αν δεν δοθεί
 
+        active_since = None
+        active_since_raw = request.args.get('active_since')   # YYYY-MM-DD, optional
+        if active_since_raw:
+            try:
+                active_since = datetime.date.fromisoformat(active_since_raw)
+            except ValueError:
+                return jsonify({"error": "active_since must be a date in YYYY-MM-DD format"}), 400
+
         try:
-            risk_data = calculate_risks(organization=organization, repo_name=repo_name)
+            risk_data = calculate_risks(organization=organization, repo_name=repo_name,
+                                        active_since=active_since)
 
             if "error" in risk_data:
                 return jsonify(risk_data), 500
@@ -354,6 +364,7 @@ def init_routes(app):
             logging.exception("Error in /ku_risk endpoint")
             return jsonify({"error": f"An unexpected error occurred: {e}"}), 500
 
+        
 
     @app.route("/employee_risk", methods=["GET"])
     def get_employee_risk_endpoint():

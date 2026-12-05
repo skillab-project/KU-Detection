@@ -4,6 +4,11 @@ from .code_preprocessing import (remove_comments, remove_imports, remove_package
 class CodeFile:
     def __init__(self, filename, content, author=None, timestamp=None, sha=None):
         self.filename = filename
+        # Raw file text, exactly as in the repository (with license header,
+        # package, imports and comments). Detector17 needs it: the model was
+        # trained on raw text and its import evidence reads the import lines.
+        # The legacy CodeBERT pipeline keeps using the cleaned `content`/`lines`.
+        self.raw_content = content
         self.content = content
         self.content = self.__clean_file()
         self.lines = self.__split_in_lines()

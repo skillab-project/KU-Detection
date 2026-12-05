@@ -188,14 +188,18 @@ def delete_analysis_by_source(repo_name: str, ku_source: str):
 # but filtered to ku_source='detector17' so the two taxonomies never mix.
 # ═════════════════════════════════════════════════════════════════════════
 
-def calculate_risks_detector17(organization=None, repo_name=None):
+def calculate_risks_detector17(organization=None, repo_name=None, active_since=None):
     """
     Calculates KU Risk (per Knowledge Unit) ONLY for Detector17 KUs.
 
     SCOPE:
       - files/impact → μόνο η ΤΡΕΧΟΥΣΑ έκδοση κάθε αρχείου (latest ανά filename).
-      - authors/employee_count → ΟΛΟΙ οι ιστορικοί contributors των αρχείων που
+      - authors/employee_count → οι ιστορικοί contributors των αρχείων που
         έχουν το KU στην τρέχουσα έκδοση.
+      - active_since (datetime.date, optional) → μετράνε μόνο όσοι έχουν
+        τουλάχιστον ένα commit στο scope από αυτή την ημερομηνία και μετά.
+        Αν για ένα KU δεν μένει κανένας ενεργός γνώστης, η γνώση έχει ήδη
+        χαθεί: probability_of_loss = 1 και orphaned = True.
 
     Το employee-level risk δεν υπολογίζεται πλέον εδώ — χρησιμοποιείται
     το Impact@Loss. Επιστρέφεται κενό dict για συμβατότητα.
@@ -233,13 +237,27 @@ def calculate_risks_detector17(organization=None, repo_name=None):
         if not analysis_data:
             return {"ku_risk": {}, "employee_risk": {}}
 
+        # (0) Ενεργοί contributors: τελευταίο commit στο scope >= active_since
+        active_authors = None
+        if active_since is not None:
+            since_dt = datetime.combine(active_since, datetime.min.time())
+            last_seen = {}
+            for _, author, _, ts in analysis_data:
+                if ts is None:
+                    continue
+                ts_naive = ts.replace(tzinfo=None) if ts.tzinfo else ts
+                if author not in last_seen or ts_naive > last_seen[author]:
+                    last_seen[author] = ts_naive
+            active_authors = {a for a, ts in last_seen.items() if ts >= since_dt}
+
         # (1) Τρέχουσα έκδοση: latest row ανά filename
         latest_by_file = {}   # filename -> (timestamp, detected_kus)
-        # (2) Όλοι οι ιστορικοί authors ανά filename
+        # (2) Ιστορικοί (ή μόνο οι ενεργοί) authors ανά filename
         authors_by_file = defaultdict(set)   # filename -> {authors}
 
         for filename, author, detected_kus, ts in analysis_data:
-            authors_by_file[filename].add(author)
+            if active_authors is None or author in active_authors:
+                authors_by_file[filename].add(author)
             if filename not in latest_by_file or ts > latest_by_file[filename][0]:
                 latest_by_file[filename] = (ts, detected_kus)
 
@@ -254,14 +272,14 @@ def calculate_risks_detector17(organization=None, repo_name=None):
             for ku, is_present in detected_kus.items():
                 if int(is_present) == 1:
                     knowledge_units[ku]['files'].add(filename)
-                    # ΟΛΟΙ όσοι άγγιξαν ΠΟΤΕ αυτό το (τρέχον) αρχείο
                     knowledge_units[ku]['authors'].update(authors_by_file[filename])
 
         ku_risk_results = {}
         for ku, data in knowledge_units.items():
-            emps = len(data['authors'])          # όλοι οι ιστορικοί contributors
+            emps = len(data['authors'])
             freq = len(data['files'])            # distinct τρέχοντα αρχεία με το KU
-            p_L = _probability_of_loss(emps)
+            orphaned = emps == 0                 # μόνο με active_since μπορεί να συμβεί
+            p_L = 1.0 if orphaned else _probability_of_loss(emps)
             impact = freq / total_files          # ∈ [0, 1]
             ku_risk = p_L * impact
             ku_risk_results[ku] = {
@@ -270,7 +288,9 @@ def calculate_risks_detector17(organization=None, repo_name=None):
                 "impact": impact,
                 "employee_count": emps,
                 "file_frequency": freq,
-                "employees_at_risk_threshold": max(1, math.ceil(0.20 * emps)),
+                "employees_at_risk_threshold": max(1, math.ceil(0.20 * emps)) if emps else 0,
+                "orphaned": orphaned,
+                "active_since": active_since.isoformat() if active_since else None,
             }
 
         return {

@@ -322,25 +322,43 @@ def delete_repo_from_db(repo_name):
     finally:
         conn.close()
 
-
 def get_all_repos_from_db(organization=None):
+    """
+    Returns the repositories (optionally of one organization), ordered by
+    development activity: most Detector17-analysed commits in the last
+    12 months first, then most contributors, then name.
+    Repositories without any Detector17 analysis get 0 and go last.
+    """
     try:
         with get_db_connection() as conn:
             with conn.cursor() as cur:
                 base_query = '''
-                    SELECT name, url, organization, description, comments, created_at, updated_at,
-                           analysis_status, analysis_start_time, analysis_end_time,
-                           analysis_progress, analysis_error_message
-                    FROM repositories
+                    SELECT r.name, r.url, r.organization, r.description, r.comments,
+                           r.created_at, r.updated_at,
+                           r.analysis_status, r.analysis_start_time, r.analysis_end_time,
+                           r.analysis_progress, r.analysis_error_message,
+                           COALESCE(a.recent_commits, 0) AS recent_commits,
+                           COALESCE(a.contributors, 0)   AS contributors
+                    FROM repositories r
+                    LEFT JOIN (
+                        SELECT repo_name,
+                               COUNT(DISTINCT sha) FILTER (
+                                   WHERE timestamp >= NOW() - INTERVAL '12 months'
+                               ) AS recent_commits,
+                               COUNT(DISTINCT author) AS contributors
+                        FROM analysis_results
+                        WHERE ku_source = 'detector17'
+                        GROUP BY repo_name
+                    ) a ON a.repo_name = r.name
                 '''
 
                 params = []
 
                 if organization:
-                    base_query += " WHERE organization = %s"
+                    base_query += " WHERE r.organization = %s"
                     params.append(organization)
 
-                base_query += " ORDER BY name;"
+                base_query += " ORDER BY recent_commits DESC, contributors DESC, r.name;"
 
                 cur.execute(base_query, tuple(params))
 
@@ -359,7 +377,9 @@ def get_all_repos_from_db(organization=None):
                         "analysis_start_time": row[8].isoformat() if row[8] else None,
                         "analysis_end_time": row[9].isoformat() if row[9] else None,
                         "analysis_progress": row[10],
-                        "analysis_error_message": row[11]
+                        "analysis_error_message": row[11],
+                        "recent_commits": int(row[12]),
+                        "contributors": int(row[13]),
                     }
                     repos.append(repo)
                 return repos
@@ -1176,16 +1196,19 @@ def _probability_of_loss(emps: int, p_individual_leave: float = 0.1, threshold_p
     p_loss = 1.0 - binom.cdf(k - 1, n=emps, p=p_individual_leave)
     return p_loss
 
-def calculate_risks(organization=None, repo_name=None):
+def calculate_risks(organization=None, repo_name=None, active_since=None):
     """
     Calculates KU Risk (per Knowledge Unit) — ΜΟΝΟ για legacy KUs.
 
     SCOPE:
       - files/impact → μόνο η ΤΡΕΧΟΥΣΑ έκδοση κάθε αρχείου (latest ανά filename).
         Αρχεία που δεν υπάρχουν πια στο codebase δεν μετρώνται.
-      - authors/employee_count → ΟΛΟΙ οι ιστορικοί contributors των αρχείων που
-        έχουν το KU στην τρέχουσα έκδοση (όποιος άγγιξε ποτέ ένα τρέχον αρχείο
-        με το KU εξακολουθεί να κατέχει τη γνώση).
+      - authors/employee_count → οι ιστορικοί contributors των αρχείων που
+        έχουν το KU στην τρέχουσα έκδοση.
+      - active_since (datetime.date, optional) → μετράνε μόνο όσοι έχουν
+        τουλάχιστον ένα commit στο scope από αυτή την ημερομηνία και μετά.
+        Αν για ένα KU δεν μένει κανένας ενεργός γνώστης, η γνώση έχει ήδη
+        χαθεί: probability_of_loss = 1 και orphaned = True.
 
     Το employee-level risk δεν υπολογίζεται πλέον εδώ — χρησιμοποιείται
     το Impact@Loss. Επιστρέφεται κενό dict για συμβατότητα.
@@ -1221,13 +1244,27 @@ def calculate_risks(organization=None, repo_name=None):
         if not analysis_data:
             return {"ku_risk": {}, "employee_risk": {}}
 
+        # (0) Ενεργοί contributors: τελευταίο commit στο scope >= active_since
+        active_authors = None
+        if active_since is not None:
+            since_dt = datetime.combine(active_since, datetime.min.time())
+            last_seen = {}
+            for _, author, _, ts in analysis_data:
+                if ts is None:
+                    continue
+                ts_naive = ts.replace(tzinfo=None) if ts.tzinfo else ts
+                if author not in last_seen or ts_naive > last_seen[author]:
+                    last_seen[author] = ts_naive
+            active_authors = {a for a, ts in last_seen.items() if ts >= since_dt}
+
         # (1) Τρέχουσα έκδοση: latest row ανά filename → ποια KUs έχει το αρχείο ΤΩΡΑ
         latest_by_file = {}   # filename -> (timestamp, detected_kus)
-        # (2) Όλοι οι ιστορικοί authors ανά filename (ανεξάρτητα από χρόνο)
+        # (2) Ιστορικοί (ή μόνο οι ενεργοί) authors ανά filename
         authors_by_file = defaultdict(set)   # filename -> {authors}
 
         for filename, author, detected_kus, ts in analysis_data:
-            authors_by_file[filename].add(author)
+            if active_authors is None or author in active_authors:
+                authors_by_file[filename].add(author)
             if filename not in latest_by_file or ts > latest_by_file[filename][0]:
                 latest_by_file[filename] = (ts, detected_kus)
 
@@ -1235,7 +1272,6 @@ def calculate_risks(organization=None, repo_name=None):
         if total_files == 0:
             return {"ku_risk": {}, "employee_risk": {}}
 
-        # files → τρέχουσα έκδοση· authors → όλοι οι ιστορικοί των τρεχόντων αρχείων
         knowledge_units = defaultdict(lambda: {'files': set(), 'authors': set()})
         for filename, (ts, detected_kus) in latest_by_file.items():
             if isinstance(detected_kus, str):
@@ -1243,14 +1279,14 @@ def calculate_risks(organization=None, repo_name=None):
             for ku, is_present in detected_kus.items():
                 if int(is_present) == 1:
                     knowledge_units[ku]['files'].add(filename)
-                    # ΟΛΟΙ όσοι άγγιξαν ΠΟΤΕ αυτό το (τρέχον) αρχείο
                     knowledge_units[ku]['authors'].update(authors_by_file[filename])
 
         ku_risk_results = {}
         for ku, data in knowledge_units.items():
-            emps = len(data['authors'])          # όλοι οι ιστορικοί contributors
+            emps = len(data['authors'])
             freq = len(data['files'])            # distinct τρέχοντα αρχεία με το KU
-            p_L = _probability_of_loss(emps)
+            orphaned = emps == 0                 # μόνο με active_since μπορεί να συμβεί
+            p_L = 1.0 if orphaned else _probability_of_loss(emps)
             impact = freq / total_files          # ∈ [0, 1]
             ku_risk = p_L * impact
             ku_risk_results[ku] = {
@@ -1259,7 +1295,9 @@ def calculate_risks(organization=None, repo_name=None):
                 "impact": impact,
                 "employee_count": emps,
                 "file_frequency": freq,
-                "employees_at_risk_threshold": max(1, math.ceil(0.20 * emps))
+                "employees_at_risk_threshold": max(1, math.ceil(0.20 * emps)) if emps else 0,
+                "orphaned": orphaned,
+                "active_since": active_since.isoformat() if active_since else None,
             }
 
         return {
@@ -1270,7 +1308,7 @@ def calculate_risks(organization=None, repo_name=None):
     except Exception as e:
         logging.exception("An error occurred during risk calculation")
         return {"error": str(e)}
-
+    
 def get_ku_counts_by_developer(developer_name, organization=None):
     all_kus = {f"K{i}": 0 for i in range(1, 28)}
 
